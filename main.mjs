@@ -33,9 +33,8 @@ function top10(buf) {
   else if (n < 786432) { cap = 32768; shift = 17; mask = 32767; growAt = 22937; }
   let K = new Float64Array(cap), C = new Int32Array(cap),
       slots = new Int32Array(cap);
-  let distinct = 0;
+  let distinct = 0, i = 0;
   const longOff = [];
-  let i = 0;
   while (i < n) {
     let c = u8[i];
     if (c <= 96) { i++; continue; }
@@ -115,7 +114,7 @@ function top10(buf) {
     });
   }
   let out = '';
-  for (let k = 0; k < words.length; k++)
+  for (let k = 0, wl = words.length; k < wl; k++)
     out += words[k] + ' ' + counts[k] + '\n';
   return out;
 }
