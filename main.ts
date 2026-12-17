@@ -1,114 +1,94 @@
-import { readFileSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
 
-const BENCH = process.env.WF_BENCH === '1';
-
-// Lexicographic byte comparison of two words stored in the same buffer.
-function cmpRange(buf: Buffer, o1: number, l1: number, o2: number, l2: number): number {
-  const m = l1 < l2 ? l1 : l2;
-  for (let k = 0; k < m; k++) {
-    const a = buf[o1 + k], b = buf[o2 + k];
-    if (a !== b) return a - b;
+// Top-10 word frequency (see README). Plain JavaScript in a .ts file.
+function grow(K, C, O, slots, distinct, cap) {
+  const nc = cap << 1, shift = 32 - Math.log2(nc), mask = nc - 1;
+  const K2 = new Float64Array(nc), C2 = new Int32Array(nc),
+        O2 = new Int32Array(nc), s2 = new Int32Array(nc);
+  for (let s = 0; s < distinct; s++) {
+    const idx = slots[s], key = K[idx];
+    let ni = Math.imul(key | 0, 2654435761) >>> shift;
+    while (C2[ni] !== 0) ni = (ni + 1) & mask;
+    K2[ni] = key; C2[ni] = C[idx]; O2[ni] = O[idx]; s2[s] = ni;
   }
-  return l1 - l2;
+  return [K2, C2, O2, s2, nc, shift, mask];
 }
 
-function top10(buf: Buffer): string {
+function top10(buf) {
   const n = buf.length;
-  const counts = new Map<string, number>();
-
-  // Scan raw bytes; no whole-input string is ever materialised.
+  const u8 = new Uint8Array(buf.buffer, buf.byteOffset, n);
+  let cap = 65536, shift = 16, mask = 65535, growAt = 45875;
+  let K = new Float64Array(cap), C = new Int32Array(cap),
+      O = new Int32Array(cap), slots = new Int32Array(cap);
+  let distinct = 0;
+  const longOff = [];
   let i = 0;
   while (i < n) {
-    let c = buf[i];
+    let c = u8[i];
     if (c < 97 || c > 122) { i++; continue; }
-    let j = i + 1;
-    while (j < n) {
-      c = buf[j];
-      if (c < 97 || c > 122) break;
-      j++;
+    const start = i;
+    let key = 0;
+    do { key = key * 27 + (c - 96); c = u8[++i]; } while (c >= 97 && c <= 122);
+    if (i - start > 11) { longOff.push(start); i++; continue; }
+    let idx = Math.imul(key | 0, 2654435761) >>> shift;
+    for (;;) {
+      if (K[idx] === key) { C[idx]++; break; }
+      if (C[idx] === 0) {
+        K[idx] = key; C[idx] = 1; O[idx] = start; slots[distinct++] = idx;
+        if (distinct > growAt) {
+          [K, C, O, slots, cap, shift, mask] = grow(K, C, O, slots, distinct, cap);
+          growAt = (cap * 0.7) | 0;
+        }
+        break;
+      }
+      idx = (idx + 1) & mask;
     }
-    const w = buf.toString('latin1', i, j);
-    const prev = counts.get(w);
-    counts.set(w, prev === undefined ? 1 : prev + 1);
-    i = j + 1;
+    i++;
   }
 
-  if (counts.size === 0) return '';
-
-  // Keep only the best 10 (count desc, then word asc) instead of sorting all.
-  const topW: string[] = [];
-  const topC: number[] = [];
-  counts.forEach((cnt, w) => {
+  const topW = [], topC = [];
+  const consider = (w, cnt) => {
     let k = topW.length;
     if (k === 10) {
-      if (cnt < topC[9]) return;
-      if (cnt === topC[9] && w >= topW[9]) return;
+      if (cnt < topC[9] || (cnt === topC[9] && w >= topW[9])) return;
       k = 9;
-    } else {
-      topW.push('');
-      topC.push(0);
-    }
+    } else { topW.push(''); topC.push(0); }
     while (k > 0 && (topC[k - 1] < cnt || (topC[k - 1] === cnt && topW[k - 1] > w))) {
-      topW[k] = topW[k - 1];
-      topC[k] = topC[k - 1];
-      k--;
+      topW[k] = topW[k - 1]; topC[k] = topC[k - 1]; k--;
     }
-    topW[k] = w;
-    topC[k] = cnt;
-  });
-
+    topW[k] = w; topC[k] = cnt;
+  };
+  for (let s = 0; s < distinct; s++) {
+    const idx = slots[s], cnt = C[idx];
+    if (topC.length === 10 && cnt < topC[9]) continue;
+    const off = O[idx];
+    let len = 0;
+    while (off + len < n) { const c = u8[off + len]; if (c < 97 || c > 122) break; len++; }
+    consider(buf.toString('latin1', off, off + len), cnt);
+  }
+  if (longOff.length) {
+    const counts = new Map();
+    for (let s = 0; s < longOff.length; s++) {
+      const off = longOff[s];
+      let len = 0;
+      while (off + len < n) { const c = u8[off + len]; if (c < 97 || c > 122) break; len++; }
+      const w = buf.toString('latin1', off, off + len);
+      const p = counts.get(w);
+      counts.set(w, p === undefined ? 1 : p + 1);
+    }
+    counts.forEach((cnt, w) => consider(w, cnt));
+  }
   let out = '';
   for (let k = 0; k < topW.length; k++) out += topW[k] + ' ' + topC[k] + '\n';
   return out;
 }
 
-function main(): void {
-  const argv = process.argv;
-  let buf: Buffer;
-
-  if (argv.length > 3) {
-    const tr = BENCH ? performance.now() : 0;
-    buf = readFileSync(argv[2]);
-    const tr1 = BENCH ? performance.now() : 0;
-    const res = top10(buf);
-    if (BENCH) {
-      const te = performance.now();
-      process.stderr.write(`read=${(tr1 - tr).toFixed(2)}ms compute=${(te - tr1).toFixed(2)}ms rss=${(process.memoryUsage.rss() / 1048576).toFixed(1)}MB\n`);
-    }
-    writeFileSync(argv[3], res);
-    return;
+const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
+const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
+for (const name of readdirSync(inDir)) {
+  if (name.endsWith('.in')) {
+    writeFileSync(outDir + '/' + name.slice(0, -3) + '.out',
+                  top10(readFileSync(inDir + '/' + name)));
+    break;
   }
-  if (argv.length === 3 && argv[2]) {
-    buf = readFileSync(argv[2]);
-    process.stdout.write(top10(buf));
-    return;
-  }
-
-  let usedDir = false;
-  try {
-    const files = readdirSync('/input');
-    for (const f of files) {
-      if (f.endsWith('.in')) {
-        buf = readFileSync(join('/input', f));
-        const out = top10(buf);
-        try { mkdirSync('/output', { recursive: true }); } catch (e) { /* ignore */ }
-        writeFileSync(join('/output', f.slice(0, f.length - 3) + '.out'), out);
-        usedDir = true;
-        break;
-      }
-    }
-  } catch (e) { /* no /input dir */ }
-
-  if (usedDir) return;
-
-  try {
-    buf = readFileSync(0);
-  } catch (e) {
-    process.stdout.write('');
-    return;
-  }
-  process.stdout.write(top10(buf));
 }
-
-main();
